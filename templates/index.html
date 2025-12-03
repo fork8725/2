@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>业务仪表盘</h1>
+
+    <div id="auth">
+      <form id="login-form">
+        <label for="username">用户名</label>
+        <input type="text" id="username" placeholder="用户名" required />
+        <label for="password">密码</label>
+        <input type="password" id="password" placeholder="密码" required />
+        <button type="submit">登录</button>
+      </form>
+      <div id="user-info" style="display:none"></div>
+    </div>
+
+    <div id="dataset-tabs" class="tabs">
+      <button data-dataset="business" class="tab active">核心业务</button>
+      <button data-dataset="order" class="tab">生产订单</button>
+      <button data-dataset="relation" class="tab">业务-订单关系</button>
+    </div>
+
+    <div class="toolbar">
+      <label for="search" class="sr-only">搜索</label>
+      <input id="search" type="text" placeholder="搜索...（按当前表字段包含匹配）" />
+      <div class="pager">
+        <button id="prev-page">上一页</button>
+        <span id="page-info">第 1 页</span>
+        <button id="next-page">下一页</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" style="display:none"></div>
+    <div id="loading" class="loading" style="display:none">加载中...</div>
+
+    <div id="admin-panel" style="display:none">
+      <h2 id="form-title">创建</h2>
+      <form id="create-form"></form>
+    </div>
+
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" style="display:none">暂无数据</div>
+  </div>
+
+  <script>
+    let token = null;
+    let role = 'guest';
+    let current = 'business';
+    let allRows = [];
+    let page = 1;
+    const pageSize = 10;
+
+    const endpoints = {
+      business: { list: '/core-business', create: '/core-business', del: (id) => `/core-business/${id}` },
+      order: { list: '/production-orders', create: '/production-orders', del: (id) => `/production-orders/${id}` },
+      relation: { list: '/business-order-relations', create: '/business-order-relations', del: (id) => `/business-order-relations/${id}` },
+    };
+
+    const tableSchemas = {
+      business: {
+        headers: ['业务ID','业务编码','名称','描述','状态','创建时间','操作'],
+        row: (r) => [r.business_id, r.business_code, r.name, r.description || '', r.status, new Date(r.created_at).toLocaleString(), actionButtons(r.business_id)],
+        idField: 'business_id',
+      },
+      order: {
+        headers: ['订单ID','订单号','产品编码','数量','计划开始','计划结束','状态','操作'],
+        row: (o) => [o.order_id, o.order_no, o.product_code, o.quantity, new Date(o.planned_start).toLocaleString(), new Date(o.planned_end).toLocaleString(), o.status, actionButtons(o.order_id)],
+        idField: 'order_id',
+      },
+      relation: {
+        headers: ['关系ID','业务ID','订单ID','备注','创建时间','操作'],
+        row: (b) => [b.relation_id, b.business_id, b.order_id, b.relation_note || '', new Date(b.created_at).toLocaleString(), actionButtons(b.relation_id)],
+        idField: 'relation_id',
+      },
+    };
+
+    function setLoading(on) {
+      document.getElementById('loading').style.display = on ? 'block' : 'none';
+    }
+    function showError(msg) {
+      const el = document.getElementById('error');
+      el.textContent = msg || '';
+      el.style.display = msg ? 'block' : 'none';
+    }
+    function toggleEmpty(show) {
+      document.getElementById('empty').style.display = show ? 'block' : 'none';
+    }
+
+    function actionButtons(id) {
+      return role === 'admin' ? `<button class="delete-btn" data-id="${id}">删除</button>` : '';
+    }
+
+    function renderTableHeader(headers) {
+      const thead = document.querySelector('#data-table thead');
+      thead.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
+    }
+
+    function renderPage() {
+      const tbody = document.querySelector('#data-table tbody');
+      const search = document.getElementById('search').value.trim().toLowerCase();
+      const filtered = !search ? allRows : allRows.filter(r => JSON.stringify(r).toLowerCase().includes(search));
+      const total = filtered.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, maxPage);
+      document.getElementById('page-info').textContent = `第 ${page} 页 / 共 ${maxPage} 页（${total} 条）`;
+      tbody.innerHTML = '';
+      toggleEmpty(total === 0);
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+      for (const row of slice) {
+        const tr = document.createElement('tr');
+        const cells = tableSchemas[current].row(row);
+        tr.innerHTML = cells.map(c => `<td title="${String(c).replace(/"/g,'&quot;')}">${c}</td>`).join('');
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function fetchList() {
+      setLoading(true);
+      showError('');
+      toggleEmpty(false);
+      try {
+        const res = await fetch(endpoints[current].list);
+        if (!res.ok) {
+          showError(`加载失败: ${res.status}`);
+          allRows = [];
+          renderPage();
+          return;
+        }
+        allRows = await res.json();
+        page = 1;
+        renderPage();
+      } catch (e) {
+        showError(e.message || '加载失败');
+        allRows = [];
+        renderPage();
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    function renderForm() {
+      const panel = document.getElementById('admin-panel');
+      panel.style.display = role === 'admin' ? 'block' : 'none';
+      const form = document.getElementById('create-form');
+      if (current === 'business') {
+        form.innerHTML = `
+          <input name="business_id" placeholder="业务ID" required />
+          <input name="business_code" placeholder="业务编码" required />
+          <input name="name" placeholder="名称" required />
+          <input name="description" placeholder="描述" />
+          <select name="status">
+            <option>Active</option>
+            <option>Paused</option>
+            <option>Archived</option>
+          </select>
+          <button type="submit">创建</button>`;
+      } else if (current === 'order') {
+        form.innerHTML = `
+          <input name="order_id" placeholder="订单ID" required />
+          <input name="order_no" placeholder="订单号" required />
+          <input name="product_code" placeholder="产品编码" required />
+          <input name="quantity" type="number" min="0" value="0" required />
+          <select name="status">
+            <option>Planned</option>
+            <option>InProgress</option>
+            <option>Completed</option>
+            <option>Cancelled</option>
+          </select>
+          <button type="submit">创建</button>`;
+      } else if (current === 'relation') {
+        form.innerHTML = `
+          <input name="relation_id" placeholder="关系ID" required />
+          <input name="business_id" placeholder="业务ID" required />
+          <input name="order_id" placeholder="订单ID" required />
+          <input name="relation_note" placeholder="备注" />
+          <button type="submit">创建</button>`;
+      }
+    }
+
+    async function switchDataset(ds) {
+      current = ds;
+      document.querySelectorAll('#dataset-tabs .tab').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-dataset') === ds));
+      renderTableHeader(tableSchemas[current].headers);
+      renderForm();
+      await fetchList();
+    }
+
+    document.getElementById('dataset-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      const ds = btn.getAttribute('data-dataset');
+      switchDataset(ds);
+    });
+
+    document.getElementById('search').addEventListener('input', () => {
+      page = 1;
+      renderPage();
+    });
+    document.getElementById('prev-page').addEventListener('click', () => {
+      page = Math.max(1, page - 1);
+      renderPage();
+    });
+    document.getElementById('next-page').addEventListener('click', () => {
+      const total = allRows.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(maxPage, page + 1);
+      renderPage();
+    });
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const fd = new FormData(e.target);
+      let body;
+      if (current === 'business') {
+        body = {
+          business_id: fd.get('business_id').trim(),
+          business_code: fd.get('business_code').trim(),
+          name: fd.get('name').trim(),
+          description: (fd.get('description')||'').trim() || null,
+          status: fd.get('status'),
+        };
+      } else if (current === 'order') {
+        body = {
+          order_id: fd.get('order_id').trim(),
+          order_no: fd.get('order_no').trim(),
+          product_code: fd.get('product_code').trim(),
+          quantity: parseInt(fd.get('quantity'), 10),
+          status: fd.get('status'),
+        };
+      } else if (current === 'relation') {
+        body = {
+          relation_id: fd.get('relation_id').trim(),
+          business_id: fd.get('business_id').trim(),
+          order_id: fd.get('order_id').trim(),
+          relation_note: (fd.get('relation_note')||'').trim() || null,
+        };
+      }
+      const res = await fetch(endpoints[current].create, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '操作失败');
+        } catch { alert('操作失败'); }
+      }
+      e.target.reset();
+      await fetchList();
+    });
+
+    document.querySelector('#data-table').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.delete-btn');
+      if (!btn) return;
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const id = btn.getAttribute('data-id');
+      const res = await fetch(endpoints[current].del(id), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok && res.status !== 204) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '删除失败');
+        } catch { alert('删除失败'); }
+      }
+      await fetchList();
+    });
+
+    async function refreshUser() {
+      if (!token) {
+        role = 'guest';
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const res = await fetch('/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        role = 'guest';
+        token = null;
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const me = await res.json();
+      role = me.role;
+      const info = document.getElementById('user-info');
+      info.textContent = `已登录: ${me.username} (${me.role})`;
+      info.style.display = 'block';
+      document.getElementById('admin-panel').style.display = role === 'admin' ? 'block' : 'none';
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const body = new URLSearchParams();
+      body.append('username', username);
+      body.append('password', password);
+      body.append('grant_type', 'password');
+      const res = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '登录失败');
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      await refreshUser();
+      await switchDataset(current);
+    });
+
+    // Initial render
+    refreshUser();
+    switchDataset('business');
+  </script>
+</body>
+</html>
